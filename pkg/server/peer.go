@@ -172,6 +172,9 @@ func (s *pathIDSet) remove(id uint32) bool {
 type peer struct {
 	tableId string
 	fsm     *fsm
+	// requestedAdminState is the last admin state that was requested. The FSM
+	// changes its admin state later. Protected by the server lock.
+	requestedAdminState adminState
 	// Policy IDs are updated with assignments under the server lock.
 	importPolicyID    string
 	exportPolicyID    string
@@ -221,6 +224,7 @@ func newPeer(g *oc.Global, conf *oc.Neighbor, state bgp.FSMState, loc *table.Tab
 	} else {
 		peer.tableId = table.GLOBAL_RIB_NAME
 	}
+	peer.requestedAdminState = peer.AdminState()
 	peer.importPolicyID = peer.tableId
 	peer.exportPolicyID = peer.tableId
 	rfs, _ := oc.AfiSafis(conf.AfiSafis).ToRfList()

@@ -4274,7 +4274,9 @@ func (s *BgpServer) checkNeighborKeys(c *oc.Neighbor, addr netip.Addr, tcpAoKeyB
 	return nil
 }
 
-func (s *BgpServer) addNeighbor(c *oc.Neighbor) error {
+// addNeighbor adds a peer. If state is nil, admin-down of the configuration
+// selects the admin state.
+func (s *BgpServer) addNeighbor(c *oc.Neighbor, state *adminState) error {
 	// Resolve config defaults BEFORE extracting/validating the neighbor address.
 	// For an unnumbered (interface-only) neighbor added via the gRPC AddPeer API
 	// - NeighborInterface set, NeighborAddress empty - SetDefaultNeighborConfigValues
@@ -4318,7 +4320,14 @@ func (s *BgpServer) addNeighbor(c *oc.Neighbor) error {
 	}
 	policy := c.ApplyPolicy
 	c.ApplyPolicy = oc.ApplyPolicy{}
+	if state != nil {
+		c.State.AdminDown = *state != adminStateUp
+	}
 	peer := newPeer(&s.bgpConfig.Global, c, bgp.BGP_FSM_IDLE, rib, s.policy, tcpAoKeyBinding, s.logger)
+	if state != nil {
+		peer.fsm.adminState.Store(*state)
+		peer.requestedAdminState = *state
+	}
 	if err := s.setPeerPolicy(peer, policy); err != nil {
 		return fmt.Errorf("failed to set peer policy for %s: %v", addr, err)
 	}
@@ -4611,7 +4620,7 @@ func (s *BgpServer) AddPeer(ctx context.Context, r *api.AddPeerRequest) error {
 			return err
 		}
 		readApplyPolicyFromAPIStruct(&c.ApplyPolicy, r.ApplyPolicy)
-		return s.addNeighbor(c)
+		return s.addNeighbor(c, nil)
 	}, true)
 }
 
@@ -4891,9 +4900,21 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 		return fmt.Errorf("%s is a dynamic neighbor: change its peer group instead", addr)
 	}
 
+	// The peer keeps its admin state if admin-down is not changed, also when
+	// DisablePeer or the prefix limit stopped it.
+	state := peer.requestedAdminState
+
 	peer.fsm.lock.Lock()
 	original := peer.fsm.pConf.ReadOnly()
 	conf := peer.fsm.pConf.ReadCopy()
+	adminDownChanged := original.Config.GetAdminDown() != c.Config.GetAdminDown()
+	if adminDownChanged {
+		state = adminStateUp
+		if c.Config.GetAdminDown() {
+			state = adminStateDown
+		}
+		peer.fsm.logger.Info("Update admin-state configuration", slog.String("State", state.String()))
+	}
 	if !oc.EqualValue(&original.AsPathOptions.Config, &c.AsPathOptions.Config) {
 		peer.fsm.logger.Info("Update aspath options")
 
@@ -4918,14 +4939,8 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 			return err
 		}
 		sub := uint8(bgp.BGP_ERROR_SUB_OTHER_CONFIGURATION_CHANGE)
-		if original.Config.GetAdminDown() != c.Config.GetAdminDown() {
+		if adminDownChanged {
 			sub = bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN
-			state := "Admin Down"
-
-			if !c.Config.GetAdminDown() {
-				state = "Admin Up"
-			}
-			peer.fsm.logger.Info("Update admin-state configuration", slog.String("State", state))
 		} else if original.Config.GetPeerAs() != c.Config.GetPeerAs() {
 			sub = bgp.BGP_ERROR_SUB_PEER_DECONFIGURED
 		}
@@ -4942,7 +4957,7 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 			peer.fsm.logger.Error("failed to delete neighbor", slog.String("Err", err.Error()))
 			return err
 		}
-		err = s.addNeighbor(c)
+		err = s.addNeighbor(c, &state)
 		if err != nil {
 			// rollback to the original configuration
 			peer.fsm.pConf.Update(original)
@@ -4994,6 +5009,17 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 				s.bfdBindInterface(original), s.bfdBindInterface(c),
 				bfdMinTTL(c),
 			)
+		}
+		if adminDownChanged && err == nil {
+			// Change the configuration only if the request is accepted, so
+			// that the same update can be sent again after an error.
+			if err = s.setAdminState(addr, "", state); err == nil {
+				peer.fsm.lock.Lock()
+				conf := peer.fsm.pConf.ReadCopy()
+				conf.Config.AdminDown = c.Config.AdminDown
+				peer.fsm.pConf.Update(&conf)
+				peer.fsm.lock.Unlock()
+			}
 		}
 		if isLimit {
 			if err == nil {
@@ -5153,6 +5179,7 @@ func (s *BgpServer) setAdminState(addr, communication string, state adminState) 
 		f := func(stateOp *adminStateOperation, message string) {
 			select {
 			case peer.fsm.adminStateCh <- *stateOp:
+				peer.requestedAdminState = stateOp.State
 				debuglog.Log(peer.fsm.logger, "set admin state", slog.String("Message", message))
 			default:
 				peer.fsm.logger.Warn("too many admin state requests are queued")

@@ -246,7 +246,10 @@ func isAfiSafiChanged(x, y []AfiSafi) bool {
 }
 
 func (n *Neighbor) NeedsResendOpenMessage(new *Neighbor) bool {
-	return !EqualValue(&n.Config, &new.Config) ||
+	// admin-down stops or starts the peer. The peer is not added again.
+	config := new.Config
+	config.AdminDown = n.Config.AdminDown
+	return !EqualValue(&n.Config, &config) ||
 		!EqualValue(&n.Transport.Config, &new.Transport.Config) ||
 		!EqualValue(&n.GracefulRestart.Config, &new.GracefulRestart.Config) ||
 		isAfiSafiChanged(n.AfiSafis, new.AfiSafis) ||

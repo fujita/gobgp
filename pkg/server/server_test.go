@@ -6419,6 +6419,98 @@ func TestUpdatePeerInvalidKeepsPeer(t *testing.T) {
 	require.NoError(t, s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: p}))
 }
 
+// admin_down stops and starts the peer. The peer is not deleted.
+func TestUpdatePeerAdminDown(t *testing.T) {
+	ctx := context.Background()
+	s := newPolicyTestServer(t)
+	const addr = "192.0.2.1"
+	conf := &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: new(addr), PeerAsn: new(uint32(65001))},
+		Transport: &api.Transport{PassiveMode: new(true)},
+	}
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: conf}))
+	waitPeerState(t, s, api.PeerState_SESSION_STATE_ACTIVE, 10*time.Second)
+	before := lookupPeer(t, s, addr)
+
+	for _, down := range []bool{true, false} {
+		want := api.PeerState_SESSION_STATE_ACTIVE
+		if down {
+			want = api.PeerState_SESSION_STATE_IDLE
+		}
+		waiter := newPeerStateWaiter(s, want)
+		conf.Conf.AdminDown = new(down)
+		require.NoError(t, s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: conf}))
+		waiter.Wait(t, 10*time.Second)
+		after := lookupPeer(t, s, addr)
+		assert.Same(t, before, after)
+		assert.Equal(t, down, after.AdminState() == adminStateDown)
+		assert.Equal(t, down, after.fsm.pConf.ReadOnly().Config.GetAdminDown())
+	}
+}
+
+// A peer that is deleted and added again keeps its admin state, unless the
+// update changes admin_down.
+func TestUpdatePeerKeepsAdminState(t *testing.T) {
+	ctx := context.Background()
+	s := newPolicyTestServer(t)
+	disable := func(addr string) error { return s.DisablePeer(ctx, &api.DisablePeerRequest{Address: addr}) }
+	enable := func(addr string) error { return s.EnablePeer(ctx, &api.EnablePeerRequest{Address: addr}) }
+	prefixLimit := func(addr string) error {
+		return s.mgmtOperation(func() error { return s.setAdminState(addr, "", adminStatePfxCt) }, true)
+	}
+	tests := []struct {
+		name              string
+		adminDown         bool
+		request           func(string) error
+		adminDownInUpdate bool
+		want              adminState
+	}{
+		{"up", false, nil, false, adminStateUp},
+		{"admin_down", true, nil, true, adminStateDown},
+		{"DisablePeer", false, disable, false, adminStateDown},
+		{"prefix limit", false, prefixLimit, false, adminStatePfxCt},
+		{"EnablePeer", true, enable, true, adminStateUp},
+		{"set admin_down", false, nil, true, adminStateDown},
+		{"clear admin_down", true, nil, false, adminStateUp},
+		{"clear admin_down after the prefix limit", true, prefixLimit, false, adminStateUp},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := fmt.Sprintf("192.0.2.%d", i+1)
+			conf := &api.Peer{
+				Conf:      &api.PeerConf{NeighborAddress: new(addr), PeerAsn: new(uint32(65001)), AdminDown: new(tt.adminDown)},
+				Transport: &api.Transport{PassiveMode: new(true)},
+			}
+			require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: conf}))
+			before := lookupPeer(t, s, addr)
+			if tt.request != nil {
+				// The update does not wait until the FSM reads the request.
+				require.NoError(t, tt.request(addr))
+			}
+			conf.Conf.LocalAsn = new(uint32(65100))
+			conf.Conf.AdminDown = new(tt.adminDownInUpdate)
+			require.NoError(t, s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: conf}))
+			after := lookupPeer(t, s, addr)
+			assert.NotSame(t, before, after)
+			assert.Equal(t, tt.want, after.AdminState())
+			state := after.fsm.pConf.ReadOnly()
+			assert.Equal(t, tt.want != adminStateUp, state.State.AdminDown)
+			assert.Equal(t, tt.adminDownInUpdate, state.Config.GetAdminDown())
+		})
+	}
+}
+
+func lookupPeer(t *testing.T, s *BgpServer, addr string) *peer {
+	t.Helper()
+	var p *peer
+	require.NoError(t, s.mgmtOperation(func() error {
+		p = s.neighborMap[netip.MustParseAddr(addr)]
+		return nil
+	}, true))
+	require.NotNil(t, p)
+	return p
+}
+
 type peerPolicyState struct {
 	peer               *peer
 	importID, exportID string
@@ -6748,7 +6840,7 @@ func TestNewPeerTakesConnectionInIdle(t *testing.T) {
 			if err := s.addNeighbor(&oc.Neighbor{
 				Config:    oc.NeighborConfig{NeighborAddress: addr, PeerAs: new(uint32(65000))},
 				Transport: oc.Transport{Config: oc.TransportConfig{PassiveMode: new(true)}},
-			}); err != nil {
+			}, nil); err != nil {
 				return err
 			}
 			p = s.neighborMap[addr]

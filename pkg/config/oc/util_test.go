@@ -99,7 +99,7 @@ func TestNeedsResendOpenMessageASPathOptions(t *testing.T) {
 		{"allow-as-path-loop-local", func(n *Neighbor) { n.AsPathOptions.Config.AllowAsPathLoopLocal = new(true) }, false},
 		{"peer-as", func(n *Neighbor) { n.Config.PeerAs = new(uint32(65001)) }, true},
 		{"local-as", func(n *Neighbor) { n.Config.LocalAs = new(uint32(65000)) }, true},
-		{"admin-down", func(n *Neighbor) { n.Config.AdminDown = new(true) }, true},
+		{"admin-down", func(n *Neighbor) { n.Config.AdminDown = new(true) }, false},
 		{"transport", func(n *Neighbor) { n.Transport.Config.RemotePort = new(uint16(1179)) }, true},
 		{"graceful-restart", func(n *Neighbor) { n.GracefulRestart.Config.Enabled = new(true) }, true},
 		{"afi-safi", func(n *Neighbor) {
