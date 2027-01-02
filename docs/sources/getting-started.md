@@ -69,11 +69,9 @@ $ sudo -E gobgpd -t yaml -f gobgpd.yml
 Sending the `SIGHUP` signal to `gobgpd` triggers a configuration reload.
 The `-a` option enables the auto reloading of the configuration whenever a change is detected.
 If you use the configuration file reload, do not change the configuration
-through the gRPC API or the `gobgp` command.
-
-A reload does not re-evaluate the routes that were already received or sent.
-After you change a policy, run a soft reset to apply the change to these routes.
-See [Policy and Soft Reset](policy.md#policy-and-soft-reset).
+through the gRPC API or the `gobgp` command. See
+[Changing a neighbor](#changing-a-neighbor) for the changes that close a BGP
+session.
 
 `gobgpd` also listens for the gRPC management API. The default listen address
 is `127.0.0.1:50051`, so only local clients can connect. The `--api-hosts`
@@ -144,3 +142,29 @@ $ gobgp neighbor 10.0.255.1 adj-out
    Network            Next Hop        AS_PATH    Attrs
    192.168.2.0/24     10.0.255.254    [64512 65002] [{Origin: 0} {Community: [65001:65002]}]
 ```
+
+## Changing a neighbor
+
+Most changes of a neighbor close the BGP session. GoBGP connects again and
+uses the new configuration for all the routes. This is the same for a reload
+of the configuration file, `gobgp neighbor update`, and `UpdatePeer` in the
+API.
+
+A change of only these options does not close the session:
+
+| Option                       | When the new value is used          |
+|------------------------------|-------------------------------------|
+| `apply-policy`               | After a soft reset, see below       |
+| `connect-retry`              | For the next connection             |
+| `idle-hold-time-after-reset` | The next time the session goes down |
+| `bfd`                        | Immediately                         |
+| `send-id` of `tcp-ao`        | Immediately                         |
+| `description`                | Immediately                         |
+
+A new policy is used only for the routes that are received or sent after the
+change. To apply it to the other routes too, run a soft reset. See
+[Policy and Soft Reset](policy.md#policy-and-soft-reset). `UpdatePeer` does not
+change the policy. Use `SetPolicyAssignment` in the API.
+
+A dynamic neighbor cannot be changed. Change its peer group instead. The new
+values are used when the neighbor connects again.

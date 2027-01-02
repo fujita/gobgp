@@ -17,6 +17,7 @@ package oc
 
 import (
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -61,58 +62,106 @@ func TestReadTcpAoMasterKey(t *testing.T) {
 	}
 }
 
-func TestIsAfiSafiChanged(t *testing.T) {
-	v4 := AfiSafi{
-		Config: AfiSafiConfig{
-			AfiSafiName: new(AFI_SAFI_TYPE_IPV4_UNICAST),
-		},
+// configFields calls fn for every configuration field of v. The function that
+// fn gets sets the field to a value that is not zero.
+func configFields(v reflect.Value, path string, fn func(path string, set func())) {
+	t := v.Type()
+	if t.Kind() != reflect.Struct || t.PkgPath() != reflect.TypeFor[Neighbor]().PkgPath() {
+		fn(path, func() { setNonZero(v) })
+		return
 	}
-	v6 := AfiSafi{
-		Config: AfiSafiConfig{
-			AfiSafiName: new(AFI_SAFI_TYPE_IPV6_UNICAST),
-		},
+	for i := range t.NumField() {
+		name := t.Field(i).Name
+		if name == "State" {
+			continue
+		}
+		f := v.Field(i)
+		if name == "AfiSafis" {
+			f = f.Index(0)
+		}
+		configFields(f, strings.TrimPrefix(path+"."+name, "."), fn)
 	}
-	old := []AfiSafi{v4}
-	changed := []AfiSafi{v4}
-	assert.False(t, isAfiSafiChanged(old, changed))
-
-	changed = append(changed, v6)
-	assert.True(t, isAfiSafiChanged(old, changed))
-
-	changed = []AfiSafi{v6}
-	assert.True(t, isAfiSafiChanged(old, changed))
-	v4ap := v4
-	v4ap.AddPaths.Config.Receive = new(true)
-	changed = []AfiSafi{v4ap}
-	assert.True(t, isAfiSafiChanged(old, changed))
 }
 
-func TestNeedsResendOpenMessage(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		change func(*Neighbor)
-		hard   bool
+func setNonZero(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		v.Set(reflect.New(v.Type().Elem()))
+		setNonZero(v.Elem())
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(1)
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Int:
+		v.SetInt(1)
+	case reflect.Float64:
+		v.SetFloat(1)
+	default:
+		if v.Type() != reflect.TypeFor[netip.Addr]() {
+			panic("unexpected type " + v.Type().String())
+		}
+		v.Set(reflect.ValueOf(netip.MustParseAddr("192.0.2.1")))
+	}
+}
+
+// A change of any field resets the session, except for the fields in the list.
+func TestNeedsSessionReset(t *testing.T) {
+	noReset := map[string]bool{
+		"Config.AdminDown":                     true,
+		"Config.Description":                   true,
+		"Config.RouteFlapDamping":              true,
+		"Timers.Config.ConnectRetry":           true,
+		"Timers.Config.IdleHoldTimeAfterReset": true,
+		"TcpAo.Config.SendId":                  true,
+	}
+	newNeighbor := func() *Neighbor { return &Neighbor{AfiSafis: make([]AfiSafi, 1)} }
+	var paths []string
+	configFields(reflect.ValueOf(newNeighbor()).Elem(), "", func(path string, _ func()) {
+		paths = append(paths, path)
+	})
+	for field := range noReset {
+		assert.Contains(t, paths, field)
+	}
+	assert.False(t, newNeighbor().NeedsSessionReset(newNeighbor()))
+
+	for _, field := range paths {
+		old, next := newNeighbor(), newNeighbor()
+		configFields(reflect.ValueOf(next).Elem(), "", func(path string, set func()) {
+			if path == field {
+				set()
+			}
+		})
+		want := !noReset[field] && !strings.HasPrefix(field, "Bfd.") && !strings.HasPrefix(field, "ApplyPolicy.")
+		assert.Equal(t, want, old.NeedsSessionReset(next), field)
+		assert.Equal(t, want, next.NeedsSessionReset(old), field)
+	}
+}
+
+func TestNeedsSessionResetAfiSafis(t *testing.T) {
+	v4 := AfiSafi{Config: AfiSafiConfig{AfiSafiName: new(AFI_SAFI_TYPE_IPV4_UNICAST)}}
+	v6 := AfiSafi{Config: AfiSafiConfig{AfiSafiName: new(AFI_SAFI_TYPE_IPV6_UNICAST)}}
+	state := v4
+	state.State.Family = bgp.RF_IPv4_UC
+	state.MpGracefulRestart.State.EndOfRibReceived = true
+	for _, tt := range []struct {
+		name      string
+		old, next []AfiSafi
+		want      bool
 	}{
-		{"unchanged", func(*Neighbor) {}, false},
-		{"allow-own-as", func(n *Neighbor) { n.AsPathOptions.Config.AllowOwnAs = new(uint8(1)) }, true},
-		{"replace-peer-as", func(n *Neighbor) { n.AsPathOptions.Config.ReplacePeerAs = new(true) }, true},
-		{"allow-as-path-loop-local", func(n *Neighbor) { n.AsPathOptions.Config.AllowAsPathLoopLocal = new(true) }, true},
-		{"peer-as", func(n *Neighbor) { n.Config.PeerAs = new(uint32(65001)) }, true},
-		{"local-as", func(n *Neighbor) { n.Config.LocalAs = new(uint32(65000)) }, true},
-		{"admin-down", func(n *Neighbor) { n.Config.AdminDown = new(true) }, false},
-		{"transport", func(n *Neighbor) { n.Transport.Config.RemotePort = new(uint16(1179)) }, true},
-		{"graceful-restart", func(n *Neighbor) { n.GracefulRestart.Config.Enabled = new(true) }, true},
-		{"afi-safi", func(n *Neighbor) {
-			n.AfiSafis = []AfiSafi{{Config: AfiSafiConfig{AfiSafiName: new(AFI_SAFI_TYPE_IPV4_UNICAST)}}}
-		}, true},
-		{"multihop", func(n *Neighbor) { n.EbgpMultihop.Config.Enabled = new(true) }, true},
-		{"ttl-security", func(n *Neighbor) { n.TtlSecurity.Config.Enabled = new(true) }, true},
+		{"same", []AfiSafi{v4, v6}, []AfiSafi{v4, v6}, false},
+		{"order", []AfiSafi{v4, v6}, []AfiSafi{v6, v4}, false},
+		{"state", []AfiSafi{v4}, []AfiSafi{state}, false},
+		{"added", []AfiSafi{v4}, []AfiSafi{v4, v6}, true},
+		{"replaced", []AfiSafi{v4}, []AfiSafi{v6}, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			old, next := &Neighbor{}, &Neighbor{}
-			tc.change(next)
-			assert.Equal(t, tc.hard, old.NeedsResendOpenMessage(next))
-			assert.Equal(t, tc.hard, next.NeedsResendOpenMessage(old))
+		t.Run(tt.name, func(t *testing.T) {
+			old, next := &Neighbor{AfiSafis: tt.old}, &Neighbor{AfiSafis: tt.next}
+			assert.Equal(t, tt.want, old.NeedsSessionReset(next))
+			assert.Equal(t, tt.want, next.NeedsSessionReset(old))
 		})
 	}
 }

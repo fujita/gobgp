@@ -4566,14 +4566,8 @@ func bfdMinTTL(conf *oc.Neighbor) int {
 	return 256 - ttl
 }
 
-func (s *BgpServer) updateBfdPeer(
-	addr string,
-	oldConfig, newConfig oc.BfdConfig,
-	localAddress netip.Addr,
-	oldBindInterface, newBindInterface string,
-	minTTL int,
-) error {
-	if s.bfdServer == nil || oc.EqualValue(&oldConfig, &newConfig) && oldBindInterface == newBindInterface {
+func (s *BgpServer) updateBfdPeer(addr string, oldConfig oc.BfdConfig, conf *oc.Neighbor) error {
+	if s.bfdServer == nil {
 		return nil
 	}
 
@@ -4584,8 +4578,9 @@ func (s *BgpServer) updateBfdPeer(
 
 	// addPeer keeps a running session when only its timers change and replaces
 	// it otherwise, so the session is deleted here only when none follows.
-	if newConfig.GetEnabled() && localAddress.IsValid() && !localAddress.IsUnspecified() {
-		return s.bfdServer.addPeer(context.Background(), ipAddr, newConfig, localAddress, newBindInterface, minTTL)
+	localAddress := bfdSourceAddress(conf)
+	if conf.Bfd.Config.GetEnabled() && localAddress.IsValid() && !localAddress.IsUnspecified() {
+		return s.bfdServer.addPeer(context.Background(), ipAddr, conf.Bfd.Config, localAddress, s.bfdBindInterface(conf), bfdMinTTL(conf))
 	}
 
 	if oldConfig.GetEnabled() {
@@ -4904,9 +4899,7 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 	// DisablePeer or the prefix limit stopped it.
 	state := peer.requestedAdminState
 
-	peer.fsm.lock.Lock()
 	original := peer.fsm.pConf.ReadOnly()
-	conf := peer.fsm.pConf.ReadCopy()
 	adminDownChanged := original.Config.GetAdminDown() != c.Config.GetAdminDown()
 	if adminDownChanged {
 		state = adminStateUp
@@ -4916,21 +4909,9 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 		peer.fsm.logger.Info("Update admin-state configuration", slog.String("State", state.String()))
 	}
 
-	bfdConfigChanged := !oc.EqualValue(&original.Bfd.Config, &c.Bfd.Config)
-	if bfdConfigChanged {
-		peer.fsm.logger.Info("Update BFD configuration")
-		conf.Bfd.Config = c.Bfd.Config
-	}
-
-	if original.Transport.Config.GetBindInterface() != c.Transport.Config.GetBindInterface() {
-		peer.fsm.logger.Info("Update BFD interface binding")
-		bfdConfigChanged = true
-	}
-
-	if original.NeedsResendOpenMessage(c) {
+	if original.NeedsSessionReset(c) {
 		// After the delete, an error would leave the server without the peer.
 		if _, err := s.checkNeighbor(c, peer.neighborAddress()); err != nil {
-			peer.fsm.lock.Unlock()
 			return err
 		}
 		sub := uint8(bgp.BGP_ERROR_SUB_OTHER_CONFIGURATION_CHANGE)
@@ -4939,33 +4920,36 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 		} else if original.Config.GetPeerAs() != c.Config.GetPeerAs() {
 			sub = bgp.BGP_ERROR_SUB_PEER_DECONFIGURED
 		}
-		// we don't hold fsm lock during del/add peer, deleteNeighbor do read only config
-		peer.fsm.pConf.Update(&conf)
-		peer.fsm.lock.Unlock()
 
 		// The delete drops the policy assignment. Add the peer with the same one.
 		c.ApplyPolicy = s.policy.GetPeerPolicy(peer.ID())
 		if err = s.deleteNeighbor(peer, bgp.BGP_ERROR_CEASE, sub, true); err != nil {
-			// rollback to the original configuration
-			peer.fsm.pConf.Update(original)
-
 			peer.fsm.logger.Error("failed to delete neighbor", slog.String("Err", err.Error()))
 			return err
 		}
-		err = s.addNeighbor(c, &state)
-		if err != nil {
-			// rollback to the original configuration
-			peer.fsm.pConf.Update(original)
-
+		if err = s.addNeighbor(c, &state); err != nil {
 			peer.fsm.logger.Error("failed to add neighbor", slog.String("Err", err.Error()))
 			return fmt.Errorf("neighbor %s is deleted, because it could not be added again with the new configuration: %w", addr, err)
 		}
 		return nil
 	}
 
+	// Only the fields that NeedsSessionReset excludes can be different here.
+	peer.fsm.lock.Lock()
+	conf := peer.fsm.pConf.ReadCopy()
+	conf.Config.Description = c.Config.Description
+	conf.State.Description = c.Config.GetDescription()
+	conf.Config.RouteFlapDamping = c.Config.RouteFlapDamping
+
 	if !oc.EqualValue(&original.Timers.Config, &c.Timers.Config) {
 		peer.fsm.logger.Info("Update timer configuration")
 		conf.Timers.Config = c.Timers.Config
+	}
+
+	bfdConfigChanged := !oc.EqualValue(&original.Bfd.Config, &c.Bfd.Config)
+	if bfdConfigChanged {
+		peer.fsm.logger.Info("Update BFD configuration")
+		conf.Bfd.Config = c.Bfd.Config
 	}
 
 	if !oc.EqualValue(&original.TcpAo.Config, &c.TcpAo.Config) {
@@ -4991,45 +4975,27 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 		conf.TcpAo = c.TcpAo
 	}
 
-	isLimit, err := peer.updatePrefixLimitConfig(&conf, c.AfiSafis)
-	if err == nil {
+	peer.fsm.pConf.Update(&conf)
+	peer.fsm.lock.Unlock()
+
+	if bfdConfigChanged {
+		if err := s.updateBfdPeer(addr, original.Bfd.Config, &conf); err != nil {
+			return err
+		}
+	}
+	if adminDownChanged {
+		// Change the configuration only if the request is accepted, so
+		// that the same update can be sent again after an error.
+		if err := s.setAdminState(addr, "", state); err != nil {
+			return err
+		}
+		peer.fsm.lock.Lock()
+		conf := peer.fsm.pConf.ReadCopy()
+		conf.Config.AdminDown = c.Config.AdminDown
 		peer.fsm.pConf.Update(&conf)
 		peer.fsm.lock.Unlock()
-		s.rebuildLocalClusterIDs()
-		if bfdConfigChanged {
-			err = s.updateBfdPeer(
-				addr,
-				original.Bfd.Config, c.Bfd.Config,
-				bfdSourceAddress(&conf),
-				s.bfdBindInterface(original), s.bfdBindInterface(c),
-				bfdMinTTL(c),
-			)
-		}
-		if adminDownChanged && err == nil {
-			// Change the configuration only if the request is accepted, so
-			// that the same update can be sent again after an error.
-			if err = s.setAdminState(addr, "", state); err == nil {
-				peer.fsm.lock.Lock()
-				conf := peer.fsm.pConf.ReadCopy()
-				conf.Config.AdminDown = c.Config.AdminDown
-				peer.fsm.pConf.Update(&conf)
-				peer.fsm.lock.Unlock()
-			}
-		}
-		if isLimit {
-			if err == nil {
-				err = s.setAdminState(addr, "", adminStatePfxCt)
-			}
-		}
-	} else {
-		// rollback to the original configuration
-		peer.fsm.pConf.Update(original)
-		peer.fsm.lock.Unlock()
-
-		peer.fsm.logger.Error("failed to update prefixLimit", slog.String("Err", err.Error()))
 	}
-
-	return err
+	return nil
 }
 
 func (s *BgpServer) UpdatePeer(ctx context.Context, r *api.UpdatePeerRequest) error {

@@ -6500,6 +6500,85 @@ func TestUpdatePeerKeepsAdminState(t *testing.T) {
 	}
 }
 
+// UpdatePeer adds the peer again for every change, except for a few fields that
+// a running peer can change.
+func TestUpdatePeerSessionReset(t *testing.T) {
+	ctx := context.Background()
+	s := newPolicyTestServer(t)
+	const addr = "192.0.2.1"
+	family := func() *api.AfiSafi {
+		return &api.AfiSafi{Config: &api.AfiSafiConfig{
+			Family:  &api.Family{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST},
+			Enabled: new(true),
+		}}
+	}
+	newPeer := func() *api.Peer {
+		return &api.Peer{
+			Conf:           &api.PeerConf{NeighborAddress: new(addr), PeerAsn: new(uint32(65000))},
+			Timers:         &api.Timers{Config: &api.TimersConfig{}},
+			Transport:      &api.Transport{PassiveMode: new(true)},
+			RouteReflector: &api.RouteReflector{},
+			RouteServer:    &api.RouteServer{},
+			AfiSafis:       []*api.AfiSafi{family()},
+		}
+	}
+	for _, tt := range []struct {
+		name   string
+		change func(*api.Peer)
+		reset  bool
+		check  func(*oc.Neighbor) bool
+	}{
+		{"unchanged", func(*api.Peer) {}, false, func(*oc.Neighbor) bool { return true }},
+		{"description", func(p *api.Peer) { p.Conf.Description = new("a") }, false, func(c *oc.Neighbor) bool {
+			return c.Config.GetDescription() == "a" && c.State.Description == "a"
+		}},
+		{"connect_retry", func(p *api.Peer) { p.Timers.Config.ConnectRetry = new(uint64(7)) }, false, func(c *oc.Neighbor) bool {
+			return c.Timers.Config.GetConnectRetry() == 7
+		}},
+		{"idle_hold_time_after_reset", func(p *api.Peer) { p.Timers.Config.IdleHoldTimeAfterReset = new(uint64(7)) }, false, func(c *oc.Neighbor) bool {
+			return c.Timers.Config.GetIdleHoldTimeAfterReset() == 7
+		}},
+		{"hold_time", func(p *api.Peer) { p.Timers.Config.HoldTime = new(uint64(7)) }, true, func(c *oc.Neighbor) bool {
+			return c.Timers.Config.GetHoldTime() == 7
+		}},
+		{"keepalive_interval", func(p *api.Peer) { p.Timers.Config.KeepaliveInterval = new(uint64(7)) }, true, func(c *oc.Neighbor) bool {
+			return c.Timers.Config.GetKeepaliveInterval() == 7
+		}},
+		{"route_reflector_client", func(p *api.Peer) { p.RouteReflector.RouteReflectorClient = new(true) }, true, func(c *oc.Neighbor) bool {
+			return c.RouteReflector.Config.GetRouteReflectorClient()
+		}},
+		{"route_server_client", func(p *api.Peer) { p.RouteServer.RouteServerClient = new(true) }, true, func(c *oc.Neighbor) bool {
+			return c.RouteServer.Config.GetRouteServerClient()
+		}},
+		{"prefix_limits", func(p *api.Peer) {
+			p.AfiSafis[0].PrefixLimits = &api.PrefixLimit{MaxPrefixes: new(uint32(7))}
+		}, true, func(c *oc.Neighbor) bool {
+			return c.AfiSafis[0].PrefixLimit.Config.GetMaxPrefixes() == 7
+		}},
+		{"long_lived_graceful_restart", func(p *api.Peer) {
+			p.AfiSafis[0].LongLivedGracefulRestart = &api.LongLivedGracefulRestart{
+				Config: &api.LongLivedGracefulRestartConfig{Enabled: new(true), LongLivedStaleTime: new(uint32(7))},
+			}
+		}, true, func(c *oc.Neighbor) bool {
+			return c.AfiSafis[0].LongLivedGracefulRestart.Config.GetLongLivedStaleTime() == 7
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: newPeer()}))
+			defer func() {
+				require.NoError(t, s.DeletePeer(ctx, &api.DeletePeerRequest{Address: addr}))
+			}()
+			before := lookupPeer(t, s, addr)
+			conf := newPeer()
+			tt.change(conf)
+			require.NoError(t, s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: conf}))
+			after := lookupPeer(t, s, addr)
+			assert.Equal(t, tt.reset, before != after)
+			assert.True(t, tt.check(after.fsm.pConf.ReadOnly()))
+		})
+	}
+}
+
 func lookupPeer(t *testing.T, s *BgpServer, addr string) *peer {
 	t.Helper()
 	var p *peer

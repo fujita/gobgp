@@ -16,6 +16,7 @@
 package oc
 
 import (
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -229,34 +230,34 @@ func equalValue(a, b reflect.Value) bool {
 	}
 }
 
-func isAfiSafiChanged(x, y []AfiSafi) bool {
-	if len(x) != len(y) {
-		return true
-	}
-	m := make(map[string]AfiSafi)
-	for i, e := range x {
-		m[string(e.Config.GetAfiSafiName())] = x[i]
-	}
-	for _, e := range y {
-		if v, ok := m[string(e.Config.GetAfiSafiName())]; !ok || !EqualValue(&v.Config, &e.Config) || !EqualValue(&v.AddPaths.Config, &e.AddPaths.Config) || !EqualValue(&v.MpGracefulRestart.Config, &e.MpGracefulRestart.Config) {
-			return true
-		}
-	}
-	return false
+// NeedsSessionReset returns true if the session has to be closed to change the
+// configuration of the neighbor to next. Every change needs it, except for the
+// fields listed here.
+func (n *Neighbor) NeedsSessionReset(next *Neighbor) bool {
+	c := *next
+	// admin-down stops or starts the peer, and the policy is not a part of the
+	// configuration of a running peer.
+	c.Config.AdminDown = n.Config.AdminDown
+	c.ApplyPolicy = n.ApplyPolicy
+
+	c.Config.Description = n.Config.Description
+	c.Config.RouteFlapDamping = n.Config.RouteFlapDamping
+	c.Timers.Config.ConnectRetry = n.Timers.Config.ConnectRetry
+	c.Timers.Config.IdleHoldTimeAfterReset = n.Timers.Config.IdleHoldTimeAfterReset
+	c.TcpAo.Config.SendId = n.TcpAo.Config.SendId
+	c.Bfd = n.Bfd
+
+	// The order of the address families has no meaning.
+	old := *n
+	old.AfiSafis = sortedAfiSafis(n.AfiSafis)
+	c.AfiSafis = sortedAfiSafis(next.AfiSafis)
+	return !EqualValue(&old, &c)
 }
 
-func (n *Neighbor) NeedsResendOpenMessage(new *Neighbor) bool {
-	// admin-down stops or starts the peer. The peer is not added again.
-	config := new.Config
-	config.AdminDown = n.Config.AdminDown
-	return !EqualValue(&n.Config, &config) ||
-		!EqualValue(&n.Transport.Config, &new.Transport.Config) ||
-		!EqualValue(&n.AsPathOptions.Config, &new.AsPathOptions.Config) ||
-		!EqualValue(&n.GracefulRestart.Config, &new.GracefulRestart.Config) ||
-		isAfiSafiChanged(n.AfiSafis, new.AfiSafis) ||
-		!EqualValue(&n.EbgpMultihop.Config, &new.EbgpMultihop.Config) ||
-		!EqualValue(&n.TtlSecurity.Config, &new.TtlSecurity.Config) ||
-		n.TcpAo.Config.GetKeychain() != new.TcpAo.Config.GetKeychain()
+func sortedAfiSafis(l []AfiSafi) []AfiSafi {
+	return slices.SortedStableFunc(slices.Values(l), func(a, b AfiSafi) int {
+		return cmp.Compare(a.Config.GetAfiSafiName(), b.Config.GetAfiSafiName())
+	})
 }
 
 // TODO: these regexp are duplicated in api

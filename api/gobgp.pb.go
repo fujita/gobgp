@@ -2243,6 +2243,12 @@ func (x *ListPeerResponse) GetPeer() *Peer {
 	return nil
 }
 
+// A change of a peer closes the session. The peer connects again with the new
+// configuration. A change of only these fields does not close the session:
+// conf.description, conf.route_flap_damping, timers.config.connect_retry,
+// timers.config.idle_hold_time_after_reset, tcp_ao.send_id and bfd.
+// conf.admin_down stops or starts the peer. To change the policy of a peer,
+// use SetPolicyAssignment.
 type UpdatePeerRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Peer          *Peer                  `protobuf:"bytes,1,opt,name=peer,proto3" json:"peer,omitempty"`

@@ -17,7 +17,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"math/bits"
 	"net"
@@ -717,39 +716,6 @@ func (peer *peer) isPrefixLimit(k bgp.Family, c *oc.PrefixLimitConfig) bool {
 		}
 	}
 	return false
-}
-
-// needs to be called under fsm.lock and fms.pConf.Update() need to be called after
-func (peer *peer) updatePrefixLimitConfig(conf *oc.Neighbor, c []oc.AfiSafi) (bool, error) {
-	x := conf.AfiSafis
-	y := c
-	if len(x) != len(y) {
-		return false, fmt.Errorf("changing supported afi-safi is not allowed")
-	}
-	m := make(map[bgp.Family]oc.PrefixLimitConfig)
-	for _, e := range x {
-		m[e.State.Family] = e.PrefixLimit.Config
-	}
-	reachLimit := false
-	for _, e := range y {
-		if p, ok := m[e.State.Family]; !ok {
-			return false, fmt.Errorf("changing supported afi-safi is not allowed")
-		} else if !oc.EqualValue(&p, &e.PrefixLimit.Config) {
-			peer.fsm.logger.Warn("update prefix limit configuration",
-				slog.String("AddressFamily", string(e.Config.GetAfiSafiName())),
-				slog.Uint64("OldMaxPrefixes", uint64(p.GetMaxPrefixes())),
-				slog.Uint64("NewMaxPrefixes", uint64(e.PrefixLimit.Config.GetMaxPrefixes())),
-				slog.Int("OldShutdownThresholdPct", int(p.GetShutdownThresholdPct())),
-				slog.Int("NewShutdownThresholdPct", int(e.PrefixLimit.Config.GetShutdownThresholdPct())))
-
-			peer.prefixLimitWarned[e.State.Family] = false
-			if peer.isPrefixLimit(e.State.Family, &e.PrefixLimit.Config) {
-				reachLimit = true
-			}
-		}
-	}
-	conf.AfiSafis = c
-	return reachLimit, nil
 }
 
 // loopCheckGlobals holds what the ingress loop checks need from outside the
