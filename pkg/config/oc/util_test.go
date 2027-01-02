@@ -87,16 +87,16 @@ func TestIsAfiSafiChanged(t *testing.T) {
 	assert.True(t, isAfiSafiChanged(old, changed))
 }
 
-func TestNeedsResendOpenMessageASPathOptions(t *testing.T) {
+func TestNeedsResendOpenMessage(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(*Neighbor)
 		hard   bool
 	}{
 		{"unchanged", func(*Neighbor) {}, false},
-		{"allow-own-as", func(n *Neighbor) { n.AsPathOptions.Config.AllowOwnAs = new(uint8(1)) }, false},
-		{"replace-peer-as", func(n *Neighbor) { n.AsPathOptions.Config.ReplacePeerAs = new(true) }, false},
-		{"allow-as-path-loop-local", func(n *Neighbor) { n.AsPathOptions.Config.AllowAsPathLoopLocal = new(true) }, false},
+		{"allow-own-as", func(n *Neighbor) { n.AsPathOptions.Config.AllowOwnAs = new(uint8(1)) }, true},
+		{"replace-peer-as", func(n *Neighbor) { n.AsPathOptions.Config.ReplacePeerAs = new(true) }, true},
+		{"allow-as-path-loop-local", func(n *Neighbor) { n.AsPathOptions.Config.AllowAsPathLoopLocal = new(true) }, true},
 		{"peer-as", func(n *Neighbor) { n.Config.PeerAs = new(uint32(65001)) }, true},
 		{"local-as", func(n *Neighbor) { n.Config.LocalAs = new(uint32(65000)) }, true},
 		{"admin-down", func(n *Neighbor) { n.Config.AdminDown = new(true) }, false},

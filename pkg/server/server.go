@@ -4915,11 +4915,6 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 		}
 		peer.fsm.logger.Info("Update admin-state configuration", slog.String("State", state.String()))
 	}
-	if !oc.EqualValue(&original.AsPathOptions.Config, &c.AsPathOptions.Config) {
-		peer.fsm.logger.Info("Update aspath options")
-
-		conf.AsPathOptions = c.AsPathOptions
-	}
 
 	bfdConfigChanged := !oc.EqualValue(&original.Bfd.Config, &c.Bfd.Config)
 	if bfdConfigChanged {

@@ -72,9 +72,8 @@ If you use the configuration file reload, do not change the configuration
 through the gRPC API or the `gobgp` command.
 
 A reload does not re-evaluate the routes that were already received or sent.
-After you change a policy or the AS path options, run a soft reset to apply the
-change to these routes. See
-[Policy and Soft Reset](policy.md#policy-and-soft-reset).
+After you change a policy, run a soft reset to apply the change to these routes.
+See [Policy and Soft Reset](policy.md#policy-and-soft-reset).
 
 `gobgpd` also listens for the gRPC management API. The default listen address
 is `127.0.0.1:50051`, so only local clients can connect. The `--api-hosts`

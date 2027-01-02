@@ -94,9 +94,6 @@ class GoBGPTestBase(unittest.TestCase):
 
         self.g2.wait_for(expected_state=BGP_FSM_ESTABLISHED, peer=self.q1)
 
-        # a reload does not re-evaluate the routes already received
-        self.g2.softreset(self.q1)
-
     def test_04_check_accept_as_loop(self):
         def f():
             r = self.g2.get_neighbor(self.q1)
@@ -108,7 +105,7 @@ class GoBGPTestBase(unittest.TestCase):
                 s = afisafi.get('state')
                 self.assertTrue('received' in s)
                 received += s.get('received')
-                accepted += s.get('accepted')
+                accepted += s.get('accepted', 0)
             self.assertEqual(received, 1)
             self.assertEqual(accepted, 1)
 

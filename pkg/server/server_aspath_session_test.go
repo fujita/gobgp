@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +28,7 @@ func listASPathTestPaths(s *BgpServer, typ api.TableType, prefix string) ([]*api
 	return result, err
 }
 
-func TestASPathOptionsKeepEstablishedSession(t *testing.T) {
+func TestASPathOptionsResetSession(t *testing.T) {
 	ctx := context.Background()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -57,7 +56,7 @@ func TestASPathOptionsKeepEstablishedSession(t *testing.T) {
 	require.NoError(t, sender.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
 		Conf:      &api.PeerConf{NeighborAddress: new("127.0.0.1"), PeerAsn: new(uint32(65000)), AllowAspathLoopLocal: new(true), AllowOwnAsn: new(uint32(10))},
 		Transport: &api.Transport{RemotePort: new(uint32(port)), LocalAddress: new("127.0.0.1")},
-		Timers:    &api.Timers{Config: &api.TimersConfig{ConnectRetry: new(uint64(1))}},
+		Timers:    &api.Timers{Config: &api.TimersConfig{ConnectRetry: new(uint64(1)), IdleHoldTimeAfterReset: new(uint64(1))}},
 	}}))
 	for _, s := range []*BgpServer{receiver, sender} {
 		waitPeerState(t, s, api.PeerState_SESSION_STATE_ESTABLISHED, 10*time.Second)
@@ -69,57 +68,6 @@ func TestASPathOptionsKeepEstablishedSession(t *testing.T) {
 		require.NoError(t, s.ListPeer(ctx, &api.ListPeerRequest{Address: "127.0.0.1"}, func(got *api.Peer) { p = got }))
 		require.NotNil(t, p)
 		return p
-	}
-	var leftEstablished atomic.Bool
-	watchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	before := []*api.Peer{getPeer(receiver), getPeer(sender)}
-	for _, s := range []*BgpServer{receiver, sender} {
-		require.NoError(t, s.WatchEvent(watchCtx, WatchEventMessageCallbacks{
-			OnPeerUpdate: func(event *apiutil.WatchEventMessage_PeerEvent, _ time.Time) {
-				if event.Type == apiutil.PEER_EVENT_STATE && event.Peer.State.SessionState != bgp.BGP_FSM_ESTABLISHED {
-					leftEstablished.Store(true)
-				}
-			},
-		}, WatchPeer()))
-	}
-	checkSession := func() {
-		t.Helper()
-		for i, s := range []*BgpServer{receiver, sender} {
-			got, old := getPeer(s), before[i]
-			assert.Equal(t, api.PeerState_SESSION_STATE_ESTABLISHED, got.State.SessionState)
-			assert.Equal(t, old.Timers.State.Uptime.AsTime(), got.Timers.State.Uptime.AsTime())
-			assert.Equal(t, old.State.Flops, got.State.Flops)
-			assert.Equal(t, old.State.Messages.Received.Open, got.State.Messages.Received.Open)
-			assert.Equal(t, old.State.Messages.Sent.Open, got.State.Messages.Sent.Open)
-			assert.Equal(t, old.State.Messages.Received.Notification, got.State.Messages.Received.Notification)
-			assert.Equal(t, old.State.Messages.Sent.Notification, got.State.Messages.Sent.Notification)
-			assert.Equal(t, old.Transport.GetLocalPort(), got.Transport.GetLocalPort())
-			assert.Equal(t, old.Transport.GetRemotePort(), got.Transport.GetRemotePort())
-		}
-		assert.False(t, leftEstablished.Load(), "a state event left Established")
-	}
-	update := func(allow uint32, replace, loopLocal bool) {
-		t.Helper()
-		oldOptions := getPeer(receiver).Conf
-		neighbor.Conf.AllowOwnAsn, neighbor.Conf.ReplacePeerAsn, neighbor.Conf.AllowAspathLoopLocal = new(allow), new(replace), new(loopLocal)
-		require.NoError(t, receiver.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: neighbor}))
-		got := getPeer(receiver)
-		assert.Equal(t, allow, got.Conf.GetAllowOwnAsn())
-		assert.Equal(t, replace, got.Conf.GetReplacePeerAsn())
-		assert.Equal(t, loopLocal, got.Conf.GetAllowAspathLoopLocal())
-		checkSession()
-		if oldOptions.GetAllowOwnAsn() != allow {
-			require.NoError(t, receiver.SoftResetPeer(ctx, &api.SoftResetPeerRequest{
-				Address: "127.0.0.1", Direction: api.SoftResetPeerRequest_DIRECTION_IN,
-			}))
-		}
-		if oldOptions.GetReplacePeerAsn() != replace || oldOptions.GetAllowAspathLoopLocal() != loopLocal {
-			require.NoError(t, receiver.SoftResetPeer(ctx, &api.SoftResetPeerRequest{
-				Address: "127.0.0.1", Direction: api.SoftResetPeerRequest_DIRECTION_OUT,
-			}))
-		}
-		checkSession()
 	}
 	addPath := func(s *BgpServer, prefix string, asns ...uint32) {
 		t.Helper()
@@ -143,55 +91,44 @@ func TestASPathOptionsKeepEstablishedSession(t *testing.T) {
 			paths, err := listASPathTestPaths(s, typ, prefix)
 			assert.NoError(c, err)
 			assert.Len(c, paths, count)
-		}, 5*time.Second, 10*time.Millisecond)
+		}, 10*time.Second, 10*time.Millisecond)
 	}
 
 	const inbound = "10.0.0.0/24"
 	addPath(sender, inbound, 65000)
 	waitPaths(receiver, api.TableType_TABLE_TYPE_ADJ_IN, inbound, 1)
 	waitPaths(receiver, api.TableType_TABLE_TYPE_GLOBAL, inbound, 0)
-	for _, allow := range []uint32{1, 0, 1} {
-		update(allow, false, false)
-		waitPaths(receiver, api.TableType_TABLE_TYPE_GLOBAL, inbound, int(allow))
-		p := getPeer(receiver)
-		require.Len(t, p.AfiSafis, 1)
-		assert.Equal(t, uint64(1), p.AfiSafis[0].State.Received)
-		assert.Equal(t, uint64(allow), p.AfiSafis[0].State.Accepted)
-	}
 	const outbound = "10.0.1.0/24"
 	addPath(receiver, outbound, 65001)
-	waitPaths(sender, api.TableType_TABLE_TYPE_GLOBAL, outbound, 0)
-	for _, replace := range []bool{true, false} {
-		update(1, replace, false)
-		count := 0
-		if replace {
-			count = 1
-		}
-		waitPaths(sender, api.TableType_TABLE_TYPE_GLOBAL, outbound, count)
-		if replace {
-			paths, err := listASPathTestPaths(sender, api.TableType_TABLE_TYPE_GLOBAL, outbound)
-			require.NoError(t, err)
-			require.Len(t, paths, 1)
-			found := false
-			for _, attr := range paths[0].Attrs {
-				if aspath, ok := attr.(*bgp.PathAttributeAsPath); ok {
-					found = true
-					require.Len(t, aspath.Value, 1)
-					assert.Equal(t, []uint32{65000, 65000}, aspath.Value[0].GetAS())
-				}
+
+	// The new session uses the new options for all the routes. No soft reset
+	// is necessary.
+	for _, tt := range []struct {
+		replacePeerAS, allowLoopLocal bool
+		asPath                        []uint32
+	}{
+		{true, false, []uint32{65000, 65000}},
+		{false, true, []uint32{65000, 65001}},
+	} {
+		flops := getPeer(sender).State.Flops
+		neighbor.Conf.AllowOwnAsn = new(uint32(1))
+		neighbor.Conf.ReplacePeerAsn, neighbor.Conf.AllowAspathLoopLocal = new(tt.replacePeerAS), new(tt.allowLoopLocal)
+		require.NoError(t, receiver.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: neighbor}))
+		require.Eventually(t, func() bool { return getPeer(sender).State.Flops == flops+1 }, 10*time.Second, 10*time.Millisecond)
+		waitPaths(receiver, api.TableType_TABLE_TYPE_GLOBAL, inbound, 1)
+		waitPaths(sender, api.TableType_TABLE_TYPE_GLOBAL, outbound, 1)
+
+		paths, err := listASPathTestPaths(sender, api.TableType_TABLE_TYPE_GLOBAL, outbound)
+		require.NoError(t, err)
+		require.Len(t, paths, 1)
+		found := false
+		for _, attr := range paths[0].Attrs {
+			if aspath, ok := attr.(*bgp.PathAttributeAsPath); ok {
+				found = true
+				require.Len(t, aspath.Value, 1)
+				assert.Equal(t, tt.asPath, aspath.Value[0].GetAS())
 			}
-			assert.True(t, found, "the received route must contain AS_PATH")
 		}
+		assert.True(t, found, "the received route must contain AS_PATH")
 	}
-	for _, allowLocal := range []bool{true, false} {
-		update(1, false, allowLocal)
-		count := 0
-		if allowLocal {
-			count = 1
-		}
-		waitPaths(sender, api.TableType_TABLE_TYPE_GLOBAL, outbound, count)
-	}
-	// Check the event stream after the final route change has crossed the session.
-	assert.Never(t, leftEstablished.Load, 100*time.Millisecond, 10*time.Millisecond)
-	checkSession()
 }

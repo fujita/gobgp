@@ -263,18 +263,18 @@ func TestUpdatePeerASPathOptions(t *testing.T) {
 	t.Cleanup(s.Stop)
 	p := &api.Peer{Conf: &api.PeerConf{NeighborAddress: new("192.0.2.1"), PeerAsn: new(uint32(65001)), AdminDown: new(true)}}
 	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: p}))
-	var original *peer
-	require.NoError(t, s.mgmtOperation(func() error {
-		original = s.neighborMap[netip.MustParseAddr(p.Conf.GetNeighborAddress())]
-		return nil
-	}, true))
-	for _, options := range []oc.AsPathOptionsConfig{
-		{AllowOwnAs: new(uint8(1))},
-		{AllowOwnAs: new(uint8(1)), ReplacePeerAs: new(true)},
-		{AllowOwnAs: new(uint8(1)), ReplacePeerAs: new(true), AllowAsPathLoopLocal: new(true)},
-		{},
-		{},
+	for _, tt := range []struct {
+		options   oc.AsPathOptionsConfig
+		recreated bool
+	}{
+		{oc.AsPathOptionsConfig{AllowOwnAs: new(uint8(1))}, true},
+		{oc.AsPathOptionsConfig{AllowOwnAs: new(uint8(1)), ReplacePeerAs: new(true)}, true},
+		{oc.AsPathOptionsConfig{AllowOwnAs: new(uint8(1)), ReplacePeerAs: new(true), AllowAsPathLoopLocal: new(true)}, true},
+		{oc.AsPathOptionsConfig{}, true},
+		{oc.AsPathOptionsConfig{}, false},
 	} {
+		options := tt.options
+		original := lookupPeer(t, s, p.Conf.GetNeighborAddress())
 		p.Conf.AllowOwnAsn = new(uint32(options.GetAllowOwnAs()))
 		p.Conf.ReplacePeerAsn = new(options.GetReplacePeerAs())
 		p.Conf.AllowAspathLoopLocal = new(options.GetAllowAsPathLoopLocal())
@@ -287,7 +287,7 @@ func TestUpdatePeerASPathOptions(t *testing.T) {
 		}))
 		require.NoError(t, s.mgmtOperation(func() error {
 			current := s.neighborMap[netip.MustParseAddr(p.Conf.GetNeighborAddress())]
-			assert.Same(t, original, current, "AS path options must not recreate the peer")
+			assert.Equal(t, tt.recreated, original != current)
 			c := current.fsm.pConf.ReadOnly()
 			assert.True(t, oc.EqualValue(&options, &c.AsPathOptions.Config))
 			assert.Equal(t, oc.AsPathOptionsState{
@@ -346,9 +346,11 @@ func TestSoftResetInAfterRepeatedASLoopUpdate(t *testing.T) {
 				want = append(want, 22)
 			}
 			require.Len(t, globalIDs(), 1+len(want))
-			input.Conf.AllowOwnAsn = new(uint32(0))
-			err := s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: input})
-			require.NoError(t, err)
+			p.fsm.lock.Lock()
+			conf := p.fsm.pConf.ReadCopy()
+			conf.AsPathOptions.Config.AllowOwnAs = new(uint8(0))
+			p.fsm.pConf.Update(&conf)
+			p.fsm.lock.Unlock()
 			// A repeated UPDATE can mark the cache rejected before the caller resets IN.
 			deliver(loop)
 			for range 2 {

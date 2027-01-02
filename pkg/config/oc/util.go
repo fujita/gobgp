@@ -251,6 +251,7 @@ func (n *Neighbor) NeedsResendOpenMessage(new *Neighbor) bool {
 	config.AdminDown = n.Config.AdminDown
 	return !EqualValue(&n.Config, &config) ||
 		!EqualValue(&n.Transport.Config, &new.Transport.Config) ||
+		!EqualValue(&n.AsPathOptions.Config, &new.AsPathOptions.Config) ||
 		!EqualValue(&n.GracefulRestart.Config, &new.GracefulRestart.Config) ||
 		isAfiSafiChanged(n.AfiSafis, new.AfiSafis) ||
 		!EqualValue(&n.EbgpMultihop.Config, &new.EbgpMultihop.Config) ||
