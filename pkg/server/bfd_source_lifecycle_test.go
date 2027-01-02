@@ -14,6 +14,7 @@ import (
 	oc "github.com/osrg/gobgp/v5/pkg/config/oc"
 	"github.com/osrg/gobgp/v5/pkg/packet/bfd"
 	"github.com/osrg/gobgp/v5/pkg/packet/bgp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -274,57 +275,32 @@ func TestBFDInferredSourceConfigUpdates(t *testing.T) {
 	}, time.Second, time.Millisecond)
 }
 
-// UpdatePeer can reach an accepted dynamic neighbor directly: the request
-// carries State.NeighborAddress and no Conf.NeighborAddress, so the neighbor
-// keeps its dynamic identity and the BFD session only takes the new timers. It
-// must keep the global bind-to-device and the established source.
-func TestBFDDynamicUpdateKeepsGlobalBindToDevice(t *testing.T) {
-	const device = "bfd0"
-	s := NewBgpServer()
-	go s.Serve()
-	t.Cleanup(s.Stop)
-	require.NoError(t, s.StartBgp(context.Background(), &api.StartBgpRequest{
-		Global: &api.Global{Asn: new(uint32(65001)), RouterId: new("1.1.1.1"), ListenPort: new(int32(-1)), BindToDevice: new(device)},
-	}))
-	require.NoError(t, s.AddPeerGroup(context.Background(), &api.AddPeerGroupRequest{PeerGroup: &api.PeerGroup{
-		Conf: &api.PeerGroupConf{PeerGroupName: new("dynamic"), PeerAsn: new(uint32(65002))},
-		Bfd:  &api.BfdPeerConfig{Enabled: new(true), Port: new(uint32(13785))},
-	}}))
-	require.NoError(t, s.AddDynamicNeighbor(context.Background(), &api.AddDynamicNeighborRequest{
-		DynamicNeighbor: &api.DynamicNeighbor{Prefix: "127.0.0.0/8", PeerGroup: "dynamic"},
-	}))
-	_, source := establishBFDSourceTCP(t, s, false, "")
+// A dynamic neighbor takes its configuration from the peer group, so UpdatePeer
+// does not change it.
+func TestUpdatePeerDynamicNeighbor(t *testing.T) {
+	s := newBFDSourceServer(t, true)
+	establishBFDSourceTCP(t, s, false, "")
 	address := netip.MustParseAddr("127.0.0.1")
-	var before *peer
-	require.NoError(t, s.mgmtOperation(func() error {
-		before = s.neighborMap[address]
-		return nil
-	}, true))
+	get := func() (p *peer, conf *oc.Neighbor) {
+		t.Helper()
+		require.NoError(t, s.mgmtOperation(func() error {
+			p = s.neighborMap[address]
+			conf = p.fsm.pConf.ReadOnly()
+			return nil
+		}, true))
+		return p, conf
+	}
+	before, conf := get()
 	require.True(t, before.isDynamicNeighbor())
-	previous := bfdSourcePeer(s)
-	require.Equal(t, device, previous.bindInterface)
-
 	err := s.UpdatePeer(context.Background(), &api.UpdatePeerRequest{Peer: &api.Peer{
-		Conf:      &api.PeerConf{PeerAsn: new(uint32(65002)), PeerGroup: new("dynamic")},
-		State:     &api.PeerState{NeighborAddress: address.String()},
-		Transport: &api.Transport{PassiveMode: new(true)},
-		Bfd:       &api.BfdPeerConfig{Enabled: new(true), Port: new(uint32(13785)), DetectionMultiplier: new(uint32(5))},
+		Conf:   &api.PeerConf{NeighborAddress: new(address.String()), PeerAsn: new(uint32(65002))},
+		Timers: &api.Timers{Config: &api.TimersConfig{ConnectRetry: new(uint64(7))}},
 	}})
-	require.NoError(t, err)
-	require.NoError(t, s.mgmtOperation(func() error {
-		if s.neighborMap[address] != before {
-			return fmt.Errorf("BFD-only update must not recreate the dynamic neighbor")
-		}
-		return nil
-	}, true))
-	require.True(t, before.isDynamicNeighbor(), "BFD-only update must keep the dynamic identity")
-	current := bfdSourcePeer(s)
-	require.True(t, current == previous, "a timer change must keep the BFD session")
-	waitConfigApplied(t, current)
-	require.Equal(t, uint8(5), current.multiplier)
-	require.False(t, current.stopped.Load())
-	require.Equal(t, device, current.bindInterface, "dynamic neighbor must keep the global bind-to-device across a BFD update")
-	require.Equal(t, source, current.localAddress.Unmap(), "BFD update must keep the established source")
+	require.ErrorContains(t, err, "dynamic neighbor")
+	after, afterConf := get()
+	assert.Same(t, before, after)
+	assert.Equal(t, conf.Timers.Config, afterConf.Timers.Config)
+	assert.Equal(t, bgp.BGP_FSM_ESTABLISHED, after.State())
 }
 
 func TestBFDDynamicConnectionCleanup(t *testing.T) {

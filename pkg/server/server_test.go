@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -6317,6 +6318,105 @@ func TestUpdatePeerKeepsPolicy(t *testing.T) {
 	peer.Conf.LocalAsn = new(uint32(65100))
 	require.NoError(t, s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: peer}))
 	check(true)
+}
+
+// An update that cannot be applied does not delete the peer.
+func TestUpdatePeerInvalidKeepsPeer(t *testing.T) {
+	ctx := context.Background()
+	s := newPolicyTestServer(t)
+	// The keys are checked only if the server listens. No socket is needed,
+	// because the checks are done before the keys are set.
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.bgpConfig.Global.Config.Port = new(int32(1))
+		return nil
+	}, true))
+	addTcpAoTestKeychain(t, s, "chain", 1, 2)
+	require.NoError(t, s.AddPeerGroup(ctx, &api.AddPeerGroupRequest{PeerGroup: &api.PeerGroup{
+		Conf: &api.PeerGroupConf{PeerGroupName: new("g"), PeerAsn: new(uint32(65001)), AuthPassword: new("group")},
+	}}))
+	require.NoError(t, s.AddDynamicNeighbor(ctx, &api.AddDynamicNeighborRequest{DynamicNeighbor: &api.DynamicNeighbor{
+		Prefix: "192.0.2.0/24", PeerGroup: "g",
+	}}))
+
+	// 198.51.100.1 is not in the prefix of the dynamic neighbors.
+	const inside, outside = "192.0.2.1", "198.51.100.1"
+	newConf := func(addr string) *api.Peer {
+		return &api.Peer{
+			Conf:        &api.PeerConf{NeighborAddress: new(addr), PeerAsn: new(uint32(65001)), AdminDown: new(true)},
+			Transport:   &api.Transport{},
+			RouteServer: &api.RouteServer{},
+		}
+	}
+	get := func(addr string) (p *peer, conf *oc.Neighbor) {
+		t.Helper()
+		require.NoError(t, s.mgmtOperation(func() error {
+			p = s.neighborMap[netip.MustParseAddr(addr)]
+			if p == nil {
+				return fmt.Errorf("neighbor %s is deleted", addr)
+			}
+			conf = p.fsm.pConf.ReadOnly()
+			return nil
+		}, true))
+		return p, conf
+	}
+	for _, addr := range []string{inside, outside} {
+		require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: newConf(addr)}))
+	}
+
+	tcpAo := &api.TcpAoPeerConfig{Keychain: new("chain"), SendId: new(uint32(1))}
+	tests := []struct {
+		name, addr string
+		change     func(*api.Peer)
+		wantError  string
+	}{
+		{"missing VRF", outside, func(p *api.Peer) { p.Conf.Vrf = new("missing") }, "VRF not found"},
+		{"route server client and route reflector client", outside, func(p *api.Peer) {
+			p.Conf.LocalAsn = new(uint32(65100))
+			p.RouteServer.RouteServerClient = new(true)
+			p.RouteReflector = &api.RouteReflector{RouteReflectorClient: new(true)}
+		}, "can't be both"},
+		{"missing keychain", outside, func(p *api.Peer) {
+			p.TcpAo = &api.TcpAoPeerConfig{Keychain: new("missing"), SendId: new(uint32(1))}
+		}, "does not exist"},
+		{"missing key", outside, func(p *api.Peer) {
+			p.TcpAo = &api.TcpAoPeerConfig{Keychain: new("chain"), SendId: new(uint32(9))}
+		}, "no key with send ID 9"},
+		{"password and TCP-AO", outside, func(p *api.Peer) { p.Conf.AuthPassword = new("a"); p.TcpAo = tcpAo }, "mutually exclusive"},
+		{"long password", outside, func(p *api.Peer) { p.Conf.AuthPassword = new(md5KeyTooLong) }, "longer than 80 bytes"},
+		{"TCP-AO in a prefix with a password", inside, func(p *api.Peer) { p.TcpAo = tcpAo }, "has a password"},
+	}
+	if runtime.GOOS == "linux" {
+		tests = append(tests, []struct {
+			name, addr string
+			change     func(*api.Peer)
+			wantError  string
+		}{
+			{"password and missing interface", outside, func(p *api.Peer) {
+				p.Conf.AuthPassword = new("a")
+				p.Transport.BindInterface = new("missing0")
+			}, "missing0"},
+			{"TCP-AO and missing interface", outside, func(p *api.Peer) {
+				p.TcpAo = tcpAo
+				p.Transport.BindInterface = new("missing0")
+			}, "missing0"},
+		}...)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before, conf := get(tt.addr)
+			p := newConf(tt.addr)
+			tt.change(p)
+			require.ErrorContains(t, s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: p}), tt.wantError)
+			after, afterConf := get(tt.addr)
+			assert.Same(t, before, after)
+			assert.Same(t, conf, afterConf)
+		})
+	}
+
+	// The same TCP-AO configuration is valid outside the prefix.
+	p := newConf(outside)
+	p.TcpAo = tcpAo
+	require.NoError(t, s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: p}))
 }
 
 type peerPolicyState struct {

@@ -45,3 +45,7 @@ func extractProtoFromAddress(address string) string {
 	// default to tcp4
 	return "tcp4"
 }
+
+// TCPMD5MaxKeyLen is the maximum length of a TCP-MD5 key. It is
+// TCP_MD5SIG_MAXKEYLEN of Linux.
+const TCPMD5MaxKeyLen = 80

@@ -45,6 +45,9 @@ and the `sample-group` configuration is used as the configuration of members of 
 Note that GoBGP will be passive mode to members of dynamic neighbors.
 So if both peers listen to each other as dynamic neighbors, the connection will never be established.
 
+A dynamic neighbor cannot be changed with `gobgp neighbor update` or `UpdatePeer`.
+Change its peer group instead. The new values are used when the neighbor connects again.
+
 ## Verification
 
 Dynamic neighbors are not shown by `gobgp neighbor` command until the connection is established.

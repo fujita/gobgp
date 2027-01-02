@@ -4200,6 +4200,80 @@ func (s *BgpServer) setPeerPolicy(peer *peer, a oc.ApplyPolicy) error {
 	return nil
 }
 
+// checkNeighbor checks the configuration of a neighbor against the state of the
+// server. It changes nothing. UpdatePeer calls it before the peer is deleted.
+func (s *BgpServer) checkNeighbor(c *oc.Neighbor, addr netip.Addr) (*tcpAoKeyBinding, error) {
+	if vrf := c.Config.GetVrf(); vrf != "" {
+		if c.RouteServer.Config.GetRouteServerClient() {
+			return nil, fmt.Errorf("route server client can't be enslaved to VRF")
+		}
+		families, _ := oc.AfiSafis(c.AfiSafis).ToRfList()
+		for _, f := range families {
+			if f != bgp.RF_IPv4_UC && f != bgp.RF_IPv6_UC && f != bgp.RF_FS_IPv4_UC && f != bgp.RF_FS_IPv6_UC {
+				return nil, fmt.Errorf("%s is not supported for VRF enslaved neighbor", f)
+			}
+		}
+		_, y := s.globalRib.GetVrf(vrf)
+		if !y {
+			return nil, fmt.Errorf("VRF not found: %s", vrf)
+		}
+	}
+
+	if c.RouteServer.Config.GetRouteServerClient() && c.RouteReflector.Config.GetRouteReflectorClient() {
+		return nil, fmt.Errorf("can't be both route-server-client and route-reflector-client")
+	}
+	if c.Config.GetAuthPassword() != "" && c.TcpAo.Config.GetKeychain() != "" {
+		return nil, fmt.Errorf("TCP-AO and TCP-MD5 authentication are mutually exclusive")
+	}
+
+	tcpAoKeyBinding, err := s.getTcpAoKeyBinding(&c.TcpAo.Config)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkNeighborKeys(c, addr, tcpAoKeyBinding); err != nil {
+		return nil, err
+	}
+	return tcpAoKeyBinding, nil
+}
+
+// checkNeighborKeys finds the errors that setting the keys on the listening
+// sockets would return, as far as they are known without the kernel.
+func (s *BgpServer) checkNeighborKeys(c *oc.Neighbor, addr netip.Addr, tcpAoKeyBinding *tcpAoKeyBinding) error {
+	if s.bgpConfig.Global.Config.GetPort() <= 0 {
+		return nil
+	}
+	if password := c.Config.GetAuthPassword(); password != "" {
+		if len(password) > netutils.TCPMD5MaxKeyLen {
+			return fmt.Errorf("the password of %s is longer than %d bytes", addr, netutils.TCPMD5MaxKeyLen)
+		}
+		return netutils.CheckKeyInterface(c.Transport.Config.GetBindInterface())
+	}
+	if tcpAoKeyBinding == nil {
+		return nil
+	}
+	bindInterface := s.tcpAoBindInterface(c.Transport.Config)
+	if err := netutils.CheckKeyInterface(bindInterface); err != nil {
+		return err
+	}
+	// The kernel does not accept a TCP-AO key for an address that has a TCP-MD5
+	// key, unless the keys are for different VRFs.
+	for name, pg := range s.peerGroupMap {
+		if pg.Conf.Config.GetAuthPassword() == "" {
+			continue
+		}
+		md5Interface := pg.Conf.Transport.Config.GetBindInterface()
+		if bindInterface != "" && md5Interface != "" && bindInterface != md5Interface {
+			continue
+		}
+		for _, d := range pg.dynamicNeighbors {
+			if d.Config.Prefix.Contains(addr.WithZone("")) {
+				return fmt.Errorf("TCP-AO cannot be used for %s: the dynamic neighbor prefix %s of peer-group %s has a password", addr, d.Config.Prefix, name)
+			}
+		}
+	}
+	return nil
+}
+
 func (s *BgpServer) addNeighbor(c *oc.Neighbor) error {
 	// Resolve config defaults BEFORE extracting/validating the neighbor address.
 	// For an unnumbered (interface-only) neighbor added via the gRPC AddPeer API
@@ -4234,30 +4308,7 @@ func (s *BgpServer) addNeighbor(c *oc.Neighbor) error {
 		return fmt.Errorf("can't overwrite the existing peer: %s", addr)
 	}
 
-	if vrf := c.Config.GetVrf(); vrf != "" {
-		if c.RouteServer.Config.GetRouteServerClient() {
-			return fmt.Errorf("route server client can't be enslaved to VRF")
-		}
-		families, _ := oc.AfiSafis(c.AfiSafis).ToRfList()
-		for _, f := range families {
-			if f != bgp.RF_IPv4_UC && f != bgp.RF_IPv6_UC && f != bgp.RF_FS_IPv4_UC && f != bgp.RF_FS_IPv6_UC {
-				return fmt.Errorf("%s is not supported for VRF enslaved neighbor", f)
-			}
-		}
-		_, y := s.globalRib.GetVrf(vrf)
-		if !y {
-			return fmt.Errorf("VRF not found: %s", vrf)
-		}
-	}
-
-	if c.RouteServer.Config.GetRouteServerClient() && c.RouteReflector.Config.GetRouteReflectorClient() {
-		return fmt.Errorf("can't be both route-server-client and route-reflector-client")
-	}
-	if c.Config.GetAuthPassword() != "" && c.TcpAo.Config.GetKeychain() != "" {
-		return fmt.Errorf("TCP-AO and TCP-MD5 authentication are mutually exclusive")
-	}
-
-	tcpAoKeyBinding, err := s.getTcpAoKeyBinding(&c.TcpAo.Config)
+	tcpAoKeyBinding, err := s.checkNeighbor(c, ipAddr)
 	if err != nil {
 		return err
 	}
@@ -4836,6 +4887,9 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 	if !ok {
 		return fmt.Errorf("neighbor that has %v doesn't exist", addr)
 	}
+	if peer.isDynamicNeighbor() {
+		return fmt.Errorf("%s is a dynamic neighbor: change its peer group instead", addr)
+	}
 
 	peer.fsm.lock.Lock()
 	original := peer.fsm.pConf.ReadOnly()
@@ -4858,6 +4912,11 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 	}
 
 	if original.NeedsResendOpenMessage(c) {
+		// After the delete, an error would leave the server without the peer.
+		if _, err := s.checkNeighbor(c, peer.neighborAddress()); err != nil {
+			peer.fsm.lock.Unlock()
+			return err
+		}
 		sub := uint8(bgp.BGP_ERROR_SUB_OTHER_CONFIGURATION_CHANGE)
 		if original.Config.GetAdminDown() != c.Config.GetAdminDown() {
 			sub = bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN
@@ -4889,7 +4948,7 @@ func (s *BgpServer) updateNeighbor(c *oc.Neighbor) error {
 			peer.fsm.pConf.Update(original)
 
 			peer.fsm.logger.Error("failed to add neighbor", slog.String("Err", err.Error()))
-			return err
+			return fmt.Errorf("neighbor %s is deleted, because it could not be added again with the new configuration: %w", addr, err)
 		}
 		return nil
 	}

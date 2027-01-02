@@ -21,6 +21,12 @@ import (
 	"syscall"
 )
 
+// CheckKeyInterface always succeeds, because a key does not use the interface on
+// this platform.
+func CheckKeyInterface(_ string) error {
+	return nil
+}
+
 func AddTCPAOKeysSockopt(_ syscall.RawConn, _ netip.Prefix, _ string, _ TCPAOConfig) error {
 	return ErrTCPAONotSupported
 }

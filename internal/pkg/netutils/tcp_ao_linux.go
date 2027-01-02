@@ -153,6 +153,13 @@ func GetTCPAOSocketCountersSockopt(sc syscall.RawConn) (TCPAOSocketCounters, err
 
 // vrfInterfaceIndex returns the VRF interface index used to scope a TCP-AO key.
 // It accepts either the VRF device or one of its enslaved devices.
+// CheckKeyInterface returns an error if a TCP-MD5 or TCP-AO key cannot be set
+// for the interface because the interface does not exist.
+func CheckKeyInterface(interfaceName string) error {
+	_, err := vrfInterfaceIndex(interfaceName)
+	return err
+}
+
 func vrfInterfaceIndex(interfaceName string) (int32, error) {
 	if interfaceName == "" {
 		return 0, nil
